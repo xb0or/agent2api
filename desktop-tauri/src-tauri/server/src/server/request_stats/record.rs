@@ -133,15 +133,6 @@ pub struct RequestEntry {
     /// 「模型用量」里拆成「真名 + 各家别名」好几行。
     #[serde(rename = "upstreamModel", default)]
     pub upstream_model: String,
-    /// 上游响应体里实际返回的模型名（诊断字段；空串 = 未采到 / 旧行）。
-    #[serde(rename = "returnedModel", default)]
-    pub returned_model: String,
-    /// 下游请求头里的 x-request-id / cf-ray（含来源头名）
-    #[serde(rename = "downstreamRequestId", default)]
-    pub downstream_request_id: String,
-    /// 上游响应头里的 x-request-id / cf-ray；展示时优先于下游
-    #[serde(rename = "upstreamRequestId", default)]
-    pub upstream_request_id: String,
     /// **下游请求体里**客户端显式指定的思考等级（如 `max`；空串 = 没指定，
     /// 或该行来自还没有此列的旧版本）。识别键与归一规则见
     /// `core::model_rules::reasoning::read_client_level`。
@@ -166,7 +157,7 @@ pub struct RequestEntry {
     /// 「重试」列只能显示一个没有信息量的「重试」标记。本字段就是那段历史。
     ///
     /// 条数上限：采集侧保证 `attempt_details.len() <= attempts`，而 `attempts`
-    /// 的上界是 `MAX_ROUTE_ATTEMPTS + 1`（32+1）。采集侧另有
+    /// 的上界是 `MAX_ROUTE_ATTEMPTS + 1`（100+1）。采集侧另有
     /// `MAX_ATTEMPT_DETAILS`（24）的体积闸 —— 截断时明细会比 `attempts` 短，
     /// 前端据此显示「只保留前 N 条」（见 requests-panel）。
     ///
@@ -216,6 +207,8 @@ pub struct RequestEntry {
     /// 模式的原始报文（请求日志的「详情」列）比看那行日志更完整。
     #[serde(rename = "sensitiveHits", default)]
     pub sensitive_hits: Vec<SensitiveHit>,
+    #[serde(rename = "privacyHits", default)]
+    pub privacy_hits: Vec<PrivacyHit>,
     /// **在途请求当前所处的转发阶段**（`connecting` / `waiting` / `streaming` /
     /// `retrying` / `queued`；空串 = 不在途 —— 终态行、旧行、转发前就失败的行）。
     ///
@@ -270,6 +263,36 @@ pub struct RequestEntry {
     pub cache_creation_1h_tokens: i64,
     #[serde(rename = "costUsd", default)]
     pub cost_usd: Option<f64>,
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    #[serde(rename = "clientProtocol", default)]
+    pub client_protocol: String,
+    #[serde(rename = "upstreamProtocol", default)]
+    pub upstream_protocol: String,
+    /// 上游响应体里实际返回的模型名（beta 线；空串 = 未采到 / 旧行）
+    #[serde(rename = "returnedModel", default)]
+    pub returned_model: String,
+    /// 下游请求头里的 x-request-id / cf-ray（beta 线）
+    #[serde(rename = "downstreamRequestId", default)]
+    pub downstream_request_id: String,
+    /// 上游响应头里的 x-request-id / cf-ray（beta 线；展示时优先于下游）
+    #[serde(rename = "upstreamRequestId", default)]
+    pub upstream_request_id: String,
+}
+
+pub(crate) const ORIGIN_GATEWAY: &str = "gateway";
+pub(crate) const ORIGIN_LOCAL_DIRECT: &str = "local_direct";
+
+pub(super) fn default_origin() -> String {
+    ORIGIN_GATEWAY.to_string()
+}
+
+pub(super) fn normalize_origin_value(raw: &str) -> String {
+    if raw.trim() == ORIGIN_LOCAL_DIRECT {
+        ORIGIN_LOCAL_DIRECT.to_string()
+    } else {
+        ORIGIN_GATEWAY.to_string()
+    }
 }
 
 /// 一个被命中的敏感词及其次数（存储契约）。
@@ -284,6 +307,18 @@ pub struct SensitiveHit {
     /// 本次请求里命中的次数
     #[serde(default)]
     pub count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrivacyHit {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub restored: i64,
 }
 
 /// 单次上游尝试的明细（存储契约）。
@@ -459,12 +494,6 @@ pub struct NewRequestEntry {
     pub client_model: String,
     /// 实际发给上游的模型名（空串 = 一次都没发出去 / 未记录）
     pub upstream_model: String,
-    /// 上游响应体里实际返回的模型名（空串 = 未采到 / 未记录）
-    pub returned_model: String,
-    /// 下游请求头里的 x-request-id / cf-ray（含来源头名）
-    pub downstream_request_id: String,
-    /// 上游响应头里的 x-request-id / cf-ray（含来源头名）
-    pub upstream_request_id: String,
     /// 下游请求显式指定的思考等级（空串 = 没指定；见 `RequestEntry::client_reasoning`）
     pub client_reasoning: String,
     /// 实际随上游请求发出的思考等级（空串 = 没有等级随行；见
@@ -477,12 +506,22 @@ pub struct NewRequestEntry {
     pub route: Value,
     /// 本次请求命中的敏感词（见 `RequestEntry::sensitive_hits`）。空表 = 没命中。
     pub sensitive_hits: Vec<SensitiveHit>,
+    pub privacy_hits: Vec<PrivacyHit>,
     /// 这条请求是不是模型测试发起的（见 `RequestEntry::is_test`；默认 false）。
     pub is_test: bool,
     /// 请求来源客户端（入口由 `User-Agent` 判别后带入，见 `RequestEntry::client`；
     /// 不采集的路径为空串）。模型测试没有下游 UA，保持空串 —— 「谁发起的」
     /// 那件事已经由 `is_test` 表达，这里不编一个 `test` 值出来。
     pub source: RequestSource,
+    /// 来源通道：`"gateway"`（经本网关转发）或 `"local_direct"`（本地采集直连请求）。
+    pub origin: String,
+    /// 下游请求的协议（空串 = 未记录 / 非网关请求）。
+    pub client_protocol: String,
+    /// 实际发给上游的协议（空串 = 未发到上游 / 未记录）。
+    pub upstream_protocol: String,
+    pub returned_model: String,
+    pub downstream_request_id: String,
+    pub upstream_request_id: String,
 }
 
 impl NewRequestEntry {
@@ -509,9 +548,6 @@ impl NewRequestEntry {
             provider: None,
             client_model: String::new(),
             upstream_model: String::new(),
-            returned_model: String::new(),
-            downstream_request_id: String::new(),
-            upstream_request_id: String::new(),
             client_reasoning: String::new(),
             upstream_reasoning: String::new(),
             id: String::new(),
@@ -522,12 +558,19 @@ impl NewRequestEntry {
             // 没走到选路时保持 Null（与旧行同一形态，展示层不渲染）
             route: Value::Null,
             sensitive_hits: Vec::new(),
+            privacy_hits: Vec::new(),
             // 默认是真实流量；模型测试那一条由 `api::model_test` 显式改成 true
             // （`RecordContext::is_test` 一路带过来）
             is_test: false,
             // 客户端同样「有采集才有值」：入口取到 UA 才填（见 `RequestEntry::client`），
             // 拿不到 UA 的路径保持空串，前端显示占位符
             source: RequestSource::default(),
+            origin: ORIGIN_GATEWAY.to_string(),
+            client_protocol: String::new(),
+            upstream_protocol: String::new(),
+            returned_model: String::new(),
+            downstream_request_id: String::new(),
+            upstream_request_id: String::new(),
         }
     }
 
@@ -613,9 +656,6 @@ impl NewRequestEntry {
             // 「看起来不同的名字」）；空串语义 = 没有点名 / 没有发出去
             client_model: self.client_model.trim().to_string(),
             upstream_model: self.upstream_model.trim().to_string(),
-            returned_model: self.returned_model.trim().to_string(),
-            downstream_request_id: self.downstream_request_id.trim().to_string(),
-            upstream_request_id: self.upstream_request_id.trim().to_string(),
             // 两个等级列同一口径：trim 后透传，空串 = 没有等级
             client_reasoning: self.client_reasoning.trim().to_string(),
             upstream_reasoning: self.upstream_reasoning.trim().to_string(),
@@ -679,6 +719,17 @@ impl NewRequestEntry {
                 })
                 .filter(|hit| !hit.word.is_empty())
                 .collect(),
+            privacy_hits: self
+                .privacy_hits
+                .into_iter()
+                .map(|hit| PrivacyHit {
+                    kind: hit.kind.trim().to_string(),
+                    count: hit.count.max(0),
+                    action: hit.action.trim().to_string(),
+                    restored: hit.restored.max(0),
+                })
+                .filter(|hit| !hit.kind.is_empty() && (hit.count > 0 || hit.restored > 0))
+                .collect(),
             // 终态行的两个阶段列恒为空：阶段是**在途**读数（合法值只有
             // `LogPhase` 的四个字面量），一条已经收尾的行没有「当前阶段」——
             // 写入侧不给值，读侧也就不必为「终态行带着阶段」写分支
@@ -692,6 +743,12 @@ impl NewRequestEntry {
             cache_creation_tokens: cw,
             cache_creation_1h_tokens: cw1h,
             cost_usd,
+            origin: normalize_origin_value(&self.origin),
+            client_protocol: crate::server::core::upstream::usage::normalize_protocol(&self.client_protocol),
+            upstream_protocol: crate::server::core::upstream::usage::normalize_protocol(&self.upstream_protocol),
+            returned_model: self.returned_model.trim().to_string(),
+            downstream_request_id: self.downstream_request_id.trim().to_string(),
+            upstream_request_id: self.upstream_request_id.trim().to_string(),
         }
     }
 }
@@ -733,6 +790,8 @@ pub struct RunningProgress {
     /// 实际随上游请求发出的思考等级（与 `upstream_model` 同点同时采集，
     /// 空串 = 还没有等级随行；口径见 `RequestEntry::upstream_reasoning`）
     pub upstream_reasoning: String,
+    /// 实际发给上游的协议（空串 = 尚未确定）
+    pub upstream_protocol: String,
     /// 到此刻为止**已经发出去**的账号数（口径同 `TelemetrySnapshot::attempts`，
     /// 恒 ≥1；前端「重试」列的标签与悬停面板的「共 N 次尝试」读它）
     pub attempts: i64,
@@ -755,6 +814,7 @@ pub struct RunningProgress {
     pub route: Option<Value>,
     /// 本次请求命中的脱敏规则（空表 = 没命中）
     pub sensitive_hits: Vec<SensitiveHit>,
+    pub privacy_hits: Vec<PrivacyHit>,
 }
 
 /// 按天聚合行（契约字段名与任务约定逐字一致）。
@@ -897,6 +957,8 @@ pub struct AccountAccum {
     pub account_id: String,
     #[serde(rename = "accountName", default)]
     pub account_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     #[serde(default)]
     pub requests: i64,
     #[serde(default)]
@@ -936,6 +998,8 @@ pub struct RequestQuery {
     pub start: Option<i64>,
     /// 结束毫秒时间戳（**开**区间上界）
     pub end: Option<i64>,
+    /// 来源通道筛选：`"gateway"` / `"local_direct"` / None（全部）。
+    pub origin: Option<String>,
     /// `view=list` 时仅查询表格展示列与轻量标记，大字段（路由回放 / 重试链 / 脱敏词 / 证据）点开详情再查。
     pub list_only: bool,
 }
@@ -976,15 +1040,17 @@ pub(super) struct RequestListRow {
     pub has_route: bool,
     pub vision_mode: String,
     pub has_sensitive_hits: bool,
+    pub has_privacy_hits: bool,
+    pub privacy_action: String,
     pub has_process_facts: bool,
     pub internal_retries: i64,
     pub has_client_evidence: bool,
     pub recorded_client_name: String,
     pub client_user_agent: String,
-    /// 上游响应体实际返回的模型名（诊断；空串 = 未采到 / 旧行）
+    pub origin: String,
+    pub client_protocol: String,
+    pub upstream_protocol: String,
     pub returned_model: String,
-    /// 下游请求头里的 x-request-id / cf-ray
     pub downstream_request_id: String,
-    /// 上游响应头里的 x-request-id / cf-ray
     pub upstream_request_id: String,
 }

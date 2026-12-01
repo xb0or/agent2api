@@ -16,6 +16,7 @@ export type RateLimitInfo = {
   status?: number | string
   code?: string | number
   resetAt?: number
+  kind?: string
   message?: string
 }
 
@@ -194,17 +195,48 @@ export function fetchAccountUsage(id: string): Promise<{ results?: UsageRow[] }>
 
 /* ─── 动态添加账号 ───────────────────────────────────────── */
 
+import type { Alicom4Config, GeetestConfig } from '../../../ui-shared/plugin-captcha-frames'
+
+export type DynamicLoginPromptOption = {
+  value: string
+  label: string
+}
+
 export type DynamicLoginField = {
   key?: string
   name?: string
   label?: string
   placeholder?: string
   type?: string
+  secret?: boolean
+  optional?: boolean
   required?: boolean
   description?: string
+  defaultValue?: string
+  options?: DynamicLoginPromptOption[]
+  when?: { key: string; op?: 'eq' | 'neq'; value: string }
+}
+
+export type SmsChallenge =
+  | ({ type: 'geetest' } & GeetestConfig)
+  | ({ type: 'alicom4' } & Alicom4Config)
+  | { type: 'external'; url: string }
+
+export type SmsConfig = {
+  phoneLabel: string
+  phonePlaceholder: string
+  countryCodes: Array<{ value: string; label: string }>
+  phoneMinLength: number
+  phoneMaxLength: number
+  codeMinLength: number
+  codeMaxLength: number
+  resendAfterSeconds: number
+  expiresAfterSeconds: number
+  challenge?: { type: 'alicom4'; captchaId: string }
 }
 
 export type DynamicLoginMethod = {
+  methodIndex?: number
   index?: number
   id?: string
   type?: string
@@ -212,21 +244,70 @@ export type DynamicLoginMethod = {
   label?: string
   title?: string
   description?: string
+  instructions?: string
+  unavailableReason?: string
+  localOnly?: boolean
+  desktopOnly?: boolean
+  embeddedOnly?: boolean
+  manualCallback?: boolean
+  callbackInput?: 'url' | 'code'
+  browserMode?: 'none' | 'external' | 'embedded'
+  prompts?: DynamicLoginField[]
   fields?: DynamicLoginField[]
   inputs?: DynamicLoginField[]
+  sms?: SmsConfig
 }
 
 export type DynamicLoginStart = {
   state?: string
   flow?: string
   provider?: string
+  methodIndex?: number
   url?: string
   authUrl?: string
   instructions?: string
+  browserMode?: string
   manualCallback?: boolean
   callbackInput?: 'url' | 'code'
   pollIntervalMs?: number
+  interactionType?: string
 }
+
+export type SmsInteractionStep = {
+  id: string
+  type: 'sms'
+  title: string
+  sms: {
+    config: SmsConfig
+    phone: string
+    countryCode: string
+    sent: boolean
+    expired: boolean
+    retryAfterSeconds: number
+    expiresAfterSeconds: number
+    message?: string
+    challenge: SmsChallenge | null
+  }
+}
+
+export type GenericInteractionStep = {
+  id: string
+  type?: 'generic'
+  title: string
+  message: string
+  fields: Array<{
+    key: string
+    label: string
+    type: 'text' | 'select'
+    secret: boolean
+    optional: boolean
+    options: Array<{ value: string; label: string }>
+  }>
+  captcha?: GeetestConfig | Alicom4Config | null
+  qr?: { url: string; expiresAt: number } | null
+}
+
+export type LoginInteractionStep = SmsInteractionStep | GenericInteractionStep
 
 export type DynamicLoginWait = {
   pending?: boolean
@@ -268,6 +349,34 @@ export function startDynamicLogin(input: {
 export function waitDynamicLogin(state: string, signal?: AbortSignal): Promise<DynamicLoginWait> {
   return apiCall(`/api/session/login/wait?state=${encodeURIComponent(state)}`, {
     signal,
+    quiet: true,
+  })
+}
+
+export function cancelDynamicLogin(state: string): Promise<{ canceled?: boolean }> {
+  return apiCall('/api/session/login/cancel', {
+    method: 'POST',
+    body: { state },
+    quiet: true,
+  })
+}
+
+export function fetchLoginInteraction(
+  state: string,
+  signal?: AbortSignal,
+): Promise<{ interaction: LoginInteractionStep | null }> {
+  return apiCall(`/api/session/login/interaction?state=${encodeURIComponent(state)}`, {
+    signal,
+    quiet: true,
+  })
+}
+
+export function submitLoginInteraction(
+  body: Record<string, unknown>,
+): Promise<{ accepted?: boolean; accountId?: string }> {
+  return apiCall('/api/session/login/interaction', {
+    method: 'POST',
+    body,
     quiet: true,
   })
 }
@@ -507,6 +616,7 @@ export function testModelOnline(
 export type RouteSettings = {
   routingStrategy?: string
   routingSticky?: string
+  routingPriority?: string
   routingFailoverBackoff?: boolean
   routingSink?: boolean
   routingBreakerEnabled?: boolean
@@ -529,6 +639,7 @@ export type RouteQueueEntry = {
 export type RouteQueuePayload = {
   strategy?: string
   sticky?: string
+  priority?: string
   model?: string | null
   lastRequestModel?: string | null
   pickedId?: string
@@ -551,6 +662,32 @@ export function fetchRoutingQueue(model?: string, signal?: AbortSignal): Promise
 
 /* ─── 网关 API Key ───────────────────────────────────────── */
 
+export type KeyUsageMetric = 'tokens' | 'requests'
+
+export type KeyUsageLimit = {
+  metric: KeyUsageMetric
+  daily?: number | null
+  weekly?: number | null
+  monthly?: number | null
+  total?: number | null
+}
+
+export type KeyUsageWindow = {
+  tokens: number
+  requests: number
+  resetsAt?: number
+}
+
+export type KeyUsageSnapshot = {
+  daily: KeyUsageWindow
+  weekly: KeyUsageWindow
+  monthly: KeyUsageWindow
+  total: KeyUsageWindow
+  exceeded: boolean
+  exceededPeriod?: 'daily' | 'weekly' | 'monthly' | 'total' | null
+  exceededReason?: string | null
+}
+
 export type GatewayKey = {
   id?: string
   name?: string
@@ -560,6 +697,8 @@ export type GatewayKey = {
   createdAt?: number
   allowedProviders?: string[]
   allowedModels?: string[]
+  usageLimit?: KeyUsageLimit | null
+  usage?: KeyUsageSnapshot | null
 }
 
 export type KeysPayload = {
@@ -578,6 +717,7 @@ export function createKey(payload: {
   key?: string
   allowedProviders: string[]
   allowedModels: string[]
+  usageLimit?: KeyUsageLimit | null
 }): Promise<KeysPayload & { created?: GatewayKey }> {
   return apiCall('/api/keys', { method: 'POST', body: payload })
 }
@@ -589,6 +729,7 @@ export function updateKey(
     enabled?: boolean
     allowedProviders?: string[]
     allowedModels?: string[]
+    usageLimit?: KeyUsageLimit | null
   },
 ): Promise<KeysPayload> {
   return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}`, {
@@ -599,6 +740,13 @@ export function updateKey(
 
 export function deleteKey(id: string): Promise<KeysPayload> {
   return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function resetKeyUsage(id: string): Promise<KeysPayload> {
+  return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}/reset-usage`, {
+    method: 'POST',
+    body: {},
+  })
 }
 
 /* ─── 代理池（供账号出站代理选择） ───────────────────────── */

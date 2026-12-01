@@ -114,13 +114,22 @@ pub fn set_models(list: &[String], api_key_id: Option<Option<String>>) -> Result
     }
     let picked = normalize(list);
     let value: Vec<String> = if picked.is_empty() { default_models() } else { picked };
-    config::update_raw_field(
+    config::try_update_raw_field(
         CONFIG_KEY,
-        json!({ "models": value, "apiKeyId": selected }),
-    );
+        |current| {
+            *current = json!({ "models": &value, "apiKeyId": &selected });
+            Ok(())
+        },
+        || "保存保活模型链失败（配置数据库不可用）".to_string(),
+    )?;
+    let summary = if value.is_empty() {
+        "（已清空）".to_string()
+    } else {
+        value.join(" → ")
+    };
     logging::log(
         "[Checkin]",
-        &format!("WorkBuddy 国际版保活模型链已改为 {}", value.join(" → ")),
+        &format!("WorkBuddy 国际版保活模型链已改为 {summary}"),
     );
     Ok(value)
 }
@@ -203,6 +212,13 @@ pub fn authorized_models() -> Result<(Vec<String>, crate::server::request_stats:
     let id = bound_id.or_else(first_key_id).ok_or_else(|| GatewayError::with_status(401, "日活保活会调用模型，请先在「网关 Key」页创建一把 Key（或设置环境变量 Key）"))?;
     let (scope, identity) = access_for_id(&id)?;
     validate_scope(&models, &scope)?;
+    if let (Some(key_id), Some(limit)) = (scope.key_id(), scope.usage_limit()) {
+        let _lease = crate::server::core::key_usage::check_and_reserve(
+            key_id,
+            scope.key_name().unwrap_or(""),
+            limit,
+        )?;
+    }
     Ok((models, identity))
 }
 
@@ -336,6 +352,8 @@ pub fn record_activity(
     entry.provider = Some("workbuddy-intl".to_string());
     entry.client_model = model.to_string();
     entry.upstream_model = model.to_string();
+    entry.client_protocol = "chat_completions".to_string();
+    entry.upstream_protocol = "chat_completions".to_string();
     entry.duration_ms = logging::now_ms() - started_at;
     entry.is_test = true;
     entry.source = RequestSource { client: "checkin_keepalive".to_string(), api_key: identity, ..Default::default() };

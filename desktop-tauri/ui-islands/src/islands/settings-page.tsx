@@ -67,9 +67,15 @@ import {
   readThemeMode,
   readZoomPercent,
   shared,
+  toast,
   type NumberField,
   type ThemeMode,
 } from './settings-model'
+import {
+  refreshExchangeRate,
+  switchDisplayCurrency,
+  usePricingDisplay,
+} from './model-pricing'
 import {
   applyUnits,
   closePasswordDialog,
@@ -135,6 +141,7 @@ import {
 import {
   readGroupTotalFiltered, readNamesHidden, setGroupTotalFiltered, setNamesHidden, subscribe,
 } from './accounts-store'
+import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
 import { PromptSettingsPanel } from '../../../ui-shared/settings-prompt-panel'
 import { promptRulesApi } from './settings-prompt-api'
 // 云同步面板（设置 → 数据）：独立成文件、自带一份数据流（/api/cloud-sync），
@@ -148,6 +155,7 @@ import { NetworkAccessDialog, NetworkAccessPanel } from './settings-network-acce
 import { GraphicsSettingsPanel } from './settings-graphics'
 import { DbRestoreDialog } from './settings-db-restore'
 import { DatabaseBackupDialogs, DatabaseBackupPanel } from './settings-database-backup'
+import { PrivacyPanel } from './settings-privacy'
 import { SanitizePanel } from './settings-sanitize'
 import { WebToolsPanel } from './settings-web-tools'
 import { ClientIdentificationPanel } from '../../../ui-shared/client-identification-panel'
@@ -349,6 +357,7 @@ function RefreshButton({ id, onClick }: { id: string; onClick: () => void }) {
 
 function GeneralPane({ snap }: { snap: SettingsSnapshot }) {
   const app = snap.app
+  const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
   // 轻量模式只挂在「关闭到托盘」上（关闭即退出时没有窗口可轻量），
   // 状态行按 未开启托盘 → 开启托盘 → 轻量模式 三级派生
   const appState = app.status === 'unavailable'
@@ -406,22 +415,101 @@ function GeneralPane({ snap }: { snap: SettingsSnapshot }) {
       </Card>
 
       <Card render={<section />} className='panel'>
-        <PanelHead title={t('计量单位')} tip={TIPS.units} />
+        <PanelHead title={t('账号登录')} />
         <CardContent className='panel-body'>
           <div className='settings-switches'>
             <SwitchRow
-              id='settings-chinese-units'
-              label={t('使用中文单位（亿 / 万）')}
-              checked={snap.unitsChinese}
-              onCheckedChange={applyUnits}
+              id='settings-login-no-auto-open'
+              label={t('使用系统浏览器时不自动打开')}
+              checked={loginNoAutoOpen}
+              onCheckedChange={setLoginNoAutoOpen}
             />
           </div>
           <div className='settings-state'>
-            {snap.unitsChinese ? STATES.unitsOn : STATES.unitsOff}
+            {loginNoAutoOpen
+              ? t('使用系统浏览器登录时，仅在弹窗内生成只读授权链接供复制，不自动拉起默认浏览器。')
+              : t('使用系统浏览器登录时，自动拉起默认浏览器，同时在弹窗内保留授权链接供复制。')}
           </div>
         </CardContent>
       </Card>
+
+      <UnitsPanel snap={snap} />
     </>
+  )
+}
+
+const CURRENCY_OPTIONS = [
+  { value: 'usd', label: t('美元 ($)') },
+  { value: 'cny', label: t('人民币 (¥)') },
+] as const
+
+function UnitsPanel({ snap }: { snap: SettingsSnapshot }) {
+  const pricing = usePricingDisplay()
+  const [currencyBusy, setCurrencyBusy] = React.useState(false)
+  const [fxBusy, setFxBusy] = React.useState(false)
+
+  return (
+    <Card render={<section />} className='panel'>
+      <PanelHead title={t('计量单位')} tip={TIPS.units} />
+      <CardContent className='panel-body'>
+        <div className='settings-switches'>
+          <SwitchRow
+            id='settings-chinese-units'
+            label={t('使用中文单位（亿 / 万）')}
+            checked={snap.unitsChinese}
+            onCheckedChange={applyUnits}
+          />
+        </div>
+        <div className='settings-state'>
+          {snap.unitsChinese ? STATES.unitsOn : STATES.unitsOff}
+        </div>
+        <div className='retention-list'>
+          <div className='retention-row'>
+            <Label>{t('计价货币')}</Label>
+            <div className='flex flex-wrap items-center gap-2.5'>
+              <SegmentedControl<'usd' | 'cny'>
+                aria-label={t('计价货币')}
+                value={pricing.currency}
+                options={CURRENCY_OPTIONS}
+                onValueChange={next => {
+                  if (next === pricing.currency || currencyBusy) return
+                  setCurrencyBusy(true)
+                  void switchDisplayCurrency(next)
+                    .then(() => {
+                      toast(next === 'cny' ? t('✅ 已切换为人民币 (¥)') : t('✅ 已切换为美元 ($)'))
+                    })
+                    .finally(() => setCurrencyBusy(false))
+                }}
+              />
+              <span className='text-[12px] text-subtle tabular-nums'>
+                {t('1 USD ≈ ¥{rate}', { rate: pricing.exchangeRate.toFixed(4) })}
+                {pricing.fx?.fallback ? t('（离线默认）') : ''}
+              </span>
+              <Button
+                id='settings-refresh-fx'
+                variant='outline'
+                size='sm'
+                disabled={fxBusy}
+                onClick={() => {
+                  setFxBusy(true)
+                  void refreshExchangeRate()
+                    .then(fx => {
+                      if (fx) toast(t('✅ 汇率已刷新：1 USD ≈ ¥{rate}', { rate: fx.rate.toFixed(4) }))
+                      else toast(t('当前环境不支持刷新汇率'), 'err')
+                    })
+                    .catch(err => {
+                      toast(t('刷新汇率失败：{message}', { message: err instanceof Error ? err.message : String(err) }), 'err')
+                    })
+                    .finally(() => setFxBusy(false))
+                }}
+              >
+                {fxBusy ? t('刷新中…') : t('刷新汇率')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 
@@ -1288,6 +1376,8 @@ function SecurityPane({ snap }: { snap: SettingsSnapshot }) {
 
   return (
     <>
+      <PrivacyPanel snap={snap} />
+
       <Card render={<section />} className='panel'>
         <PanelHead
           title={t('网关跨域访问（CORS）')}

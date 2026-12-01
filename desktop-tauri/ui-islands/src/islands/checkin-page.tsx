@@ -80,7 +80,7 @@ function CheckinPage(): React.ReactElement {
   React.useEffect(() => {
     const timer = window.setInterval(() => {
       const page = (window as unknown as { wbApp?: { currentPage?: string } }).wbApp?.currentPage
-      if (document.hidden || page !== 'checkin') return
+      if (document.hidden || page !== 'checkin' || store.saving) return
       if (store.center?.auto?.running || store.center?.travel?.running || store.center?.pluginTasks?.some(pluginTaskRunning)
         || activeTab === 'schedule' && (store.center?.auto?.enabled || store.center?.pluginTasks?.some(row => row.task.enabled))) void loadCenter()
     }, 3000)
@@ -88,9 +88,10 @@ function CheckinPage(): React.ReactElement {
   }, [])
 
   const switchTab = (next: string) => {
-    const section = CHECKIN_SECTION_OPTIONS.find(option => option.value === next)
+    const normalized = next === 'onboarding' || next === 'plans' || next === 'growth' ? 'benefits' : next
+    const section = CHECKIN_SECTION_OPTIONS.find(option => option.value === normalized)
     const value: Tab = section ? 'center'
-      : (TABS as readonly string[]).includes(next) ? next as Tab : 'center'
+      : (TABS as readonly string[]).includes(normalized) ? normalized as Tab : 'center'
     activeTab = value
     setTab(value)
     if (section) patch({ centerSection: section.value })

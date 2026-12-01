@@ -111,10 +111,9 @@ const INFLIGHT_WAIT_MS: u64 = 45_000;
 
 /// 选路循环的最大轮数（防病态数据下的无限回环）。
 ///
-/// Node 版靠 `pickNextAccount` 返回 null 收尾 —— 每次轮换都会往 triedIds 里
-/// 加一个账号，而账号上限是 20，所以必然收敛。这里额外加一个轮数上限兜底：
-/// 万一账号数据被手工改出「同一个 id 出现两次」之类的怪状，宁可报错也不要空转。
-pub(super) const MAX_ROUTE_ATTEMPTS: usize = 32;
+/// 与 `config::error_policy::MAX_SWITCHES`（100）对齐，让高账号数部署在配置到
+/// 100 时不会在转发层被提前截断。
+pub(super) const MAX_ROUTE_ATTEMPTS: usize = 100;
 
 /// 在途请求的完成信号（去重队列用）。
 ///
@@ -504,6 +503,39 @@ impl UpstreamService {
         // 会让它悬空 —— 所以先取一份快照、再从它取两个读数值。
         let config = crate::server::config::current();
         let sanitize = config.sanitize_settings();
+        let privacy = config.privacy_settings();
+        if images.is_some() && privacy.settings.enabled {
+            return Err(GatewayError::bad_request(
+                "隐私脱敏已开启，图片生成与编辑接口不支持本地脱敏，未转发",
+            )
+            .with_code("privacy_unsupported_endpoint"));
+        }
+        if privacy.settings.enabled
+            && privacy.settings.ephemeral_placeholders
+            && native.as_ref().is_some_and(|n| {
+                n.protocol == crate::server::core::protocol::native::WireProtocol::Responses
+                    && crate::server::core::privacy::is_stateful_responses_request(&n.body)
+            })
+        {
+            return Err(GatewayError::bad_request(
+                "已开启「每次请求随机占位符」，不支持引用上游历史（previous_response_id / conversation）；请关闭该选项或发送完整上下文，未转发",
+            )
+            .with_code("privacy_stateful_responses"));
+        }
+        let privacy_vault = crate::server::core::privacy::RequestVault::for_ephemeral_mode(
+            privacy.settings.enabled && privacy.settings.ephemeral_placeholders,
+        );
+        let privacy_json_output = if let Some(native_req) = native.as_ref() {
+            crate::server::core::privacy::request_expects_json_output(
+                &native_req.body,
+                native_req.protocol,
+            )
+        } else {
+            crate::server::core::privacy::request_expects_json_output(
+                &upstream_body,
+                crate::server::core::protocol::native::WireProtocol::Chat,
+            )
+        };
         let developer_role_compat = config.developer_role_compat();
         let prompt_request = request.telemetry.prompt_request().unwrap_or_else(|| {
             let snapshot = crate::server::config::client_identification::current();
@@ -546,6 +578,8 @@ impl UpstreamService {
             client_headers: &request.client_headers,
             telemetry: &request.telemetry,
             sanitize,
+            privacy: privacy.clone(),
+            privacy_vault: privacy_vault.clone(),
             developer_role_compat,
             image_compress,
             prompt,
@@ -560,8 +594,23 @@ impl UpstreamService {
         let outcome = if let Some(resumed) = resumed_vision {
             vision_compat::rewrite(outcome, &resumed.requested, self, request.telemetry.clone())
         } else { outcome };
-        Ok(if images.is_none() {
+        let outcome = if images.is_none() {
             usage_normalize::normalize_outcome(outcome, request.telemetry.clone())
+        } else {
+            outcome
+        };
+        let should_restore = images.is_none()
+            && privacy.settings.enabled
+            && privacy.settings.reversible
+            && (request.telemetry.needs_privacy_restore()
+                || (!privacy_vault.is_ephemeral() && privacy_vault.stats() > 0));
+        Ok(if should_restore {
+            crate::server::core::privacy::unmask_outcome_with_options(
+                outcome,
+                request.telemetry.clone(),
+                privacy_vault,
+                privacy_json_output,
+            )
         } else {
             outcome
         })

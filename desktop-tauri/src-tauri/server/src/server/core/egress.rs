@@ -196,6 +196,9 @@ fn describe_proxy(proxy: &ResolvedProxy) -> &str {
 ///
 /// 抽出来是因为 `build_client`（显式出口）与 `build_system_proxy_client`
 /// （跟随系统代理）只差「代理怎么装」一段，超时 / UA / 连接池必须逐字一致。
+/// 出厂泛用 UA 的常量入口（供只需要默认值的调用点复用）。
+pub const DEFAULT_USER_AGENT: &str = crate::server::config::DEFAULT_EGRESS_USER_AGENT;
+
 fn base_builder(timeouts: &TimeoutSettings) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(timeouts.connect_ms()))

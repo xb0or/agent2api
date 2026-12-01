@@ -56,6 +56,26 @@ pub(super) fn finished(result: Result<(), String>) {
     }
 }
 
+pub fn dismiss_error(operation_id: Option<&str>) -> Result<Value, String> {
+    let mut value = state().lock().map_err(|_| "脚本插件任务不可用")?;
+    if value["active"] == true {
+        return Ok(value.clone());
+    }
+    if let Some(expected) = operation_id.filter(|id| !id.is_empty()) {
+        if value["operationId"].as_str() != Some(expected) {
+            return Ok(value.clone());
+        }
+    }
+    if value.get("error").is_some_and(|error| !error.is_null()) || value["stage"] == "failed" {
+        value["error"] = Value::Null;
+        if value["stage"] == "failed" {
+            value["stage"] = json!("");
+        }
+        value["updatedAt"] = json!(crate::server::logging::now_ms());
+    }
+    Ok(value.clone())
+}
+
 fn allow_catalog_fallback(
     expected_id: Option<&str>,
     packages: &[super::storage::Package],
@@ -82,11 +102,17 @@ pub fn install(
     }
     let source = super::source::InstallSource::parse(&name, &version)?;
     let before_registry = super::storage::read()?;
-    if let Some(id) = &expected_id {
-        if !before_registry.packages.iter().any(|package| &package.id == id) {
-            return Err("待更新的脚本插件不存在".into());
-        }
-    }
+    let existing = if let Some(id) = &expected_id {
+        Some(
+            before_registry
+                .packages
+                .iter()
+                .find(|package| &package.id == id)
+                .ok_or("待更新的脚本插件不存在")?,
+        )
+    } else {
+        None
+    };
     let allow_fallback = allow_catalog_fallback(expected_id.as_deref(), &before_registry.packages, &source);
     let mut target = match &source {
         super::source::InstallSource::Local { path } => json!({ "source": format!("file:{}", path.display()) }),
@@ -100,8 +126,13 @@ pub fn install(
             "source": format!("github:{repository}"), "version": reference,
         }),
     };
-    if let Some(id) = &expected_id { target["id"] = json!(id); }
-    begin("install", target)?;
+    if let Some(existing) = existing {
+        target["id"] = json!(existing.id);
+        if target.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
+            target["name"] = json!(existing.name);
+        }
+    }
+    begin(if existing.is_some() { "update" } else { "install" }, target)?;
     crate::spawn_task(async move {
         let result = async {
             let executable = super::bun::ensure().await?;
@@ -117,6 +148,11 @@ pub fn install(
             }
             let before = super::storage::read()?;
             let mut after = before.clone();
+            if let Some(db) = super::identities::shared_db() {
+                if let Some(accounts) = super::identities::account_providers(&db) {
+                    super::identities::prune_unused(&mut after, &accounts);
+                }
+            }
             if let Some(previous) = after.packages.iter_mut().find(|item| item.id == package.id) {
                 package.enabled = previous.enabled;
                 package.installed_at = previous.installed_at;
@@ -166,7 +202,13 @@ pub fn change(
         .iter_mut()
         .find(|package| package.id == id)
         .ok_or("脚本插件不存在")?;
-    let target = json!({ "id": package.id, "name": package.name, "version": package.version });
+    let mut target = json!({ "id": package.id, "name": package.name, "version": package.version });
+    if let Some(flag) = enabled {
+        target["enabled"] = json!(flag);
+    }
+    if let Some(ref provider_id) = provider {
+        target["provider"] = json!(provider_id);
+    }
     match action.as_str() {
         "reload" => {
             if !package.enabled { return Err("插件已停用，请先启用后再重新加载".into()); }
@@ -221,14 +263,111 @@ pub fn change(
     Ok(operation())
 }
 
+pub fn bind_alias(id: String, original: String, alias: String) -> Result<Value, String> {
+    let before = super::storage::read()?;
+    let db = super::identities::shared_db().ok_or("账号库尚未就绪")?;
+    let active_accounts =
+        super::identities::account_providers(&db).ok_or("无法读取账号提供商列表")?;
+    let reserved_native = super::identities::native_reserved_ids();
+    let mut after = before.clone();
+    super::identities::bind_alias_in_registry(
+        &mut after,
+        &id,
+        &original,
+        &alias,
+        &active_accounts,
+        &reserved_native,
+    )?;
+    let package = after
+        .packages
+        .iter()
+        .find(|package| package.id == id)
+        .ok_or("脚本插件不存在")?;
+    let target = json!({ "id": package.id, "name": package.name, "version": package.version });
+    begin("bind_alias", target)?;
+    crate::spawn_task(async move {
+        let result = async {
+            let executable = if after.packages.iter().any(|package| package.enabled) {
+                super::bun::ensure().await?
+            } else {
+                std::path::PathBuf::new()
+            };
+            switch(before, after, executable, None).await
+        }
+        .await;
+        finished(result);
+    });
+    Ok(operation())
+}
+
+/// 云同步下载或整库恢复后对齐脚本插件身份映射；若已安装插件需要切换提供商标识，则平滑重载脚本宿主。
+pub async fn reconcile_after_restore(db: &crate::server::db::Db) -> Result<bool, String> {
+    let _mutation = plugin_host::operations::mutation_guard().await;
+    let Some(active_accounts) = super::identities::account_providers(db) else {
+        return Ok(false);
+    };
+    let before = super::storage::read()?;
+    let mut after = before.clone();
+    let mut outcome = match super::identities::load_from_db(db) {
+        Some(synced) => super::identities::apply_synced(&mut after, &synced, &active_accounts),
+        None => super::identities::ReconcileOutcome {
+            changed: super::identities::prune_unused(&mut after, &active_accounts),
+            needs_reload: false,
+        },
+    };
+    if !outcome.needs_reload && super::runtime::host().is_some() {
+        let mismatch = after
+            .packages
+            .iter()
+            .filter(|package| package.enabled)
+            .any(|package| {
+                package.providers.iter().any(|provider| {
+                    super::runtime::package_for_provider(provider).as_deref()
+                        != Some(package.id.as_str())
+                })
+            });
+        if mismatch {
+            outcome.needs_reload = true;
+        }
+    }
+    if !outcome.changed && !outcome.needs_reload {
+        return Ok(false);
+    }
+    if !outcome.needs_reload {
+        super::storage::save(&after)?;
+        return Ok(false);
+    }
+    if plugin_accounts::shared().is_none() {
+        super::storage::save(&after)?;
+        return Ok(false);
+    }
+    let executable = if after.packages.iter().any(|package| package.enabled) {
+        super::bun::ensure().await?
+    } else {
+        std::path::PathBuf::new()
+    };
+    switch_locked(before, after, executable, None, false).await?;
+    Ok(true)
+}
+
 pub(super) async fn switch(
+    before: Registry,
+    after: Registry,
+    executable: std::path::PathBuf,
+    retry: Option<&str>,
+) -> Result<(), String> {
+    let _mutation = plugin_host::operations::mutation_guard().await;
+    switch_locked(before, after, executable, retry, true).await
+}
+
+async fn switch_locked(
     mut before: Registry,
     mut after: Registry,
     executable: std::path::PathBuf,
     retry: Option<&str>,
+    sync_db: bool,
 ) -> Result<(), String> {
     let store = plugin_accounts::shared().ok_or("账号库尚未就绪")?;
-    let _mutation = plugin_host::operations::mutation_guard().await;
     if let Some(id) = retry {
         let current = super::storage::read()?;
         if !current.packages.iter().any(|package| package.id == id && package.enabled) {
@@ -246,6 +385,11 @@ pub(super) async fn switch(
     let current = super::storage::read()?;
     if serde_json::to_value(&current).map_err(|error| error.to_string())? != serde_json::to_value(&before).map_err(|error| error.to_string())? {
         return Err("插件配置已被其他操作修改，请重新操作".into());
+    }
+    if let Some(db) = store.database() {
+        if let Some(accounts) = super::identities::account_providers(db) {
+            super::identities::prune_unused(&mut after, &accounts);
+        }
     }
     let mut ids = super::runtime::all_ids(&before);
     ids.extend(super::runtime::all_ids(&after));
@@ -316,6 +460,11 @@ pub(super) async fn switch(
         }
         return Err(format!("{error}；原安装记录已保留"));
     }
+    if sync_db {
+        if let Some(db) = store.database() {
+            super::identities::sync_to_db(&after, db);
+        }
+    }
     drop(guard);
     crate::server::core::providers::catalog::invalidate();
     crate::server::core::checkin_schedules::extend_plugin_providers_once();
@@ -361,5 +510,42 @@ mod tests {
         assert!(!allow_catalog_fallback(Some(&installed.id), &[], &source));
         assert!(!allow_catalog_fallback(None, &[installed], &source));
         assert!(allow_catalog_fallback(None, &[], &source));
+    }
+
+    #[test]
+    fn dismiss_error_clears_failed_operation_and_respects_operation_id() {
+        {
+            let mut value = state().lock().unwrap();
+            *value = json!({
+                "active": false,
+                "action": "update",
+                "operationId": "op-1",
+                "stage": "failed",
+                "error": "脚本插件清单无法解析",
+                "updatedAt": 1
+            });
+        }
+        let mismatched = dismiss_error(Some("op-other")).unwrap();
+        assert_eq!(mismatched["error"], "脚本插件清单无法解析");
+
+        let cleared = dismiss_error(Some("op-1")).unwrap();
+        assert!(cleared["error"].is_null());
+        assert_eq!(cleared["stage"], "");
+
+        {
+            let mut value = state().lock().unwrap();
+            *value = json!({
+                "active": true,
+                "action": "update",
+                "operationId": "op-2",
+                "stage": "package",
+                "error": null
+            });
+        }
+        let active = dismiss_error(Some("op-2")).unwrap();
+        assert_eq!(active["active"], true);
+        assert_eq!(active["stage"], "package");
+
+        *state().lock().unwrap() = json!({ "active": false });
     }
 }

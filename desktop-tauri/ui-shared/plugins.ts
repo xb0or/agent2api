@@ -62,6 +62,8 @@ export type StorePlugin = {
   platforms: ReleasePlatform[]
   homepage?: string | null
   icon?: string | null
+  downloads?: number | null
+  category?: 'agent' | 'web' | 'scheduled_task' | string
   providers?: Array<{ id: string; label?: string }>
   requireSigned?: boolean
 }
@@ -151,6 +153,15 @@ export type ScriptCatalogInfo = {
   repositoryUrl?: string | null
   stars?: number | null
   starsAt?: number
+  downloads?: number | null
+}
+
+export type ScriptIdentityRecord = {
+  name?: string | null
+  source?: string | null
+  selector?: string | null
+  repository?: string | null
+  aliases: Record<string, string>
 }
 
 export type ScriptPackage = ScriptCatalogInfo & {
@@ -168,6 +179,7 @@ export type ScriptPackage = ScriptCatalogInfo & {
   running: boolean
   startup?: PluginLoadStatus | null
   providers: PackProvider[]
+  providerAliases?: Record<string, string>
 }
 
 export type ScriptOperation = {
@@ -175,7 +187,14 @@ export type ScriptOperation = {
   startedAt?: number
   active: boolean
   action?: string
-  target?: { id?: string | null; name?: string | null; source?: string | null; version?: string | null }
+  target?: {
+    id?: string | null
+    name?: string | null
+    source?: string | null
+    version?: string | null
+    enabled?: boolean | null
+    provider?: string | null
+  }
   stage?: string
   message?: string
   received?: number
@@ -217,6 +236,7 @@ export type ScriptPluginsState = {
   runtime: { version: string; installed: boolean; path?: string; error?: string | null }
   packages: ScriptPackage[]
   operation: ScriptOperation
+  identities?: Record<string, ScriptIdentityRecord>
   error?: string | null
   hostError?: string | null
   recommended?: ScriptRecommendation | null
@@ -238,6 +258,7 @@ export type ScriptPluginsState = {
 }
 
 export type PluginsPayload = {
+  revision?: string
   capacity?: import('./runtime-capacity').CapacitySnapshot
   supportsPackPreview?: boolean
   maxPackBytes?: number
@@ -254,6 +275,7 @@ export type PluginsPayload = {
   pluginsDir: string
   catalog: ReleaseState
   updates: PluginUpdate[]
+  taskUpdateCount?: number
   operations: PluginOperation[]
 }
 
