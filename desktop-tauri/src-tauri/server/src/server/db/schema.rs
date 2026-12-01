@@ -366,7 +366,7 @@ pub fn is_reserved(key: &str) -> bool {
 /// 请求日志新增「积分」列读它。与 token 四列刻意不同：这一列**可空 REAL** ——
 /// `NULL` = 这一家没上报（旧行 / 不提供该读数），0 = 确实零消耗；用 0 兜底会
 /// 把「没读到」画成「花了 0 积分」，比缺一列更难排查。
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 42;
 
 /// 版本 1 的全部表与索引：改造前所有 JSON / JSONL 文件的对应形态。
 ///
@@ -1123,6 +1123,11 @@ fn apply_version(
             ensure_requests_column(conn, "downstream_request_id", "TEXT NOT NULL DEFAULT ''")?;
             ensure_requests_column(conn, "upstream_request_id", "TEXT NOT NULL DEFAULT ''")
         }
+        // 41 / 42：补上游 3.6.1 的 v33 / v34。beta 线的旧库曾把 33/34 用在
+        // 自己的两列上，导致上游这两版被版本号撞掉；这里用幂等方式重放。
+        // 全新库 / 上游库已经执行过，重放是空操作。
+        41 => conn.execute_batch(include_str!("schema_task_plugins.sql")),
+        42 => ensure_requests_column(conn, "privacy_hits", "TEXT NOT NULL DEFAULT '[]'"),
         _ => Ok(()),
     }
 }

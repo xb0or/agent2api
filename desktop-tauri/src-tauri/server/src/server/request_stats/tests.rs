@@ -474,3 +474,59 @@ fn usage_summary_accounts_include_provider_for_local_direct_and_legacy_daily_row
     assert!(unknown_row.get("provider").is_none());
     assert!(unknown_row.get("providerLabel").is_none());
 }
+
+#[test]
+fn lightweight_list_returns_the_same_rows() {
+    let (_dir, stats, _) = seed();
+    let query = RequestQuery { list_only: true, ..RequestQuery::default() };
+    let page = stats.query_requests(&query);
+    assert_eq!(page["total"], 5);
+    assert_eq!(page["matched"], 5);
+    assert_eq!(page["entries"].as_array().expect("entries 数组").len(), 5);
+}
+#[test]
+fn upgrading_from_upstream_schema_adds_beta_columns() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let path = dir.path().join("agent2api.db");
+    {
+        let _db = Db::open(&path).expect("建库");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("打开库");
+        conn.execute_batch(
+            "ALTER TABLE requests DROP COLUMN returned_model; \
+             ALTER TABLE requests DROP COLUMN downstream_request_id; \
+             ALTER TABLE requests DROP COLUMN upstream_request_id; \
+             PRAGMA user_version = 38;",
+        ).expect("模拟上游 3.6.1 库");
+    }
+    let db = Db::open(&path).expect("从上游 38 升级到 40");
+    let stats = RequestStats::with_db(Some(db), Retention::default);
+    stats.record(entry("ok", crate::server::logging::now_ms()));
+    let page = stats.query_requests(&RequestQuery { list_only: true, ..RequestQuery::default() });
+    assert_eq!(page["entries"].as_array().expect("entries 数组").len(), 1);
+}
+#[test]
+fn upgrading_from_beta_schema_adds_upstream_columns() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let path = dir.path().join("agent2api.db");
+    {
+        let _db = Db::open(&path).expect("建库");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("打开库");
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_requests_origin_ts; \
+             ALTER TABLE requests DROP COLUMN origin; \
+             ALTER TABLE requests DROP COLUMN privacy_hits; \
+             ALTER TABLE requests DROP COLUMN client_protocol; \
+             ALTER TABLE requests DROP COLUMN upstream_protocol; \
+             PRAGMA user_version = 34;",
+        ).expect("模拟 beta 3.5 库");
+    }
+    let db = Db::open(&path).expect("从 beta 34 升级到 40");
+    let stats = RequestStats::with_db(Some(db), Retention::default);
+    stats.record(entry("ok", crate::server::logging::now_ms()));
+    let page = stats.query_requests(&RequestQuery { list_only: true, ..RequestQuery::default() });
+    assert_eq!(page["entries"].as_array().expect("entries 数组").len(), 1);
+}
