@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::{anthropic, responses};
+use super::{anthropic, gemini, responses};
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +14,7 @@ pub enum WireProtocol {
     Chat,
     Responses,
     Anthropic,
+    Gemini,
 }
 
 impl WireProtocol {
@@ -22,6 +23,7 @@ impl WireProtocol {
             "chat_completions" => Some(Self::Chat),
             "responses" => Some(Self::Responses),
             "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -31,6 +33,7 @@ impl WireProtocol {
             Self::Chat => "chat_completions",
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -48,6 +51,10 @@ impl NativeRequest {
             WireProtocol::Chat => Ok(body.clone()),
             WireProtocol::Anthropic => anthropic::chat_from_anthropic(&body),
             WireProtocol::Responses => responses::chat_from_responses(&body),
+            WireProtocol::Gemini => {
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                gemini::chat_from_gemini(&body, model)
+            }
         };
         let (projection, translation_error) = match translated {
             Ok(chat) => (chat, None),
@@ -100,10 +107,15 @@ pub fn response_model_of(protocol: WireProtocol, body: &Value) -> Option<String>
     let target = match protocol {
         WireProtocol::Anthropic => body.get("message").unwrap_or(body),
         WireProtocol::Responses => body.get("response").unwrap_or(body),
+        WireProtocol::Gemini => body,
         WireProtocol::Chat => body,
     };
-    target
-        .get("model")
+    let declared = if protocol == WireProtocol::Gemini {
+        target.get("modelVersion")
+    } else {
+        target.get("model")
+    };
+    declared
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -124,6 +136,14 @@ pub fn rewrite_response_model(protocol: WireProtocol, body: &mut Value, model: &
         WireProtocol::Responses => {
             if let Some(response) = body.get_mut("response") {
                 changed |= replace_model(response, model);
+            }
+        }
+        WireProtocol::Gemini => {
+            if let Some(value) = body.get_mut("modelVersion") {
+                if value.as_str() != Some(model) {
+                    *value = Value::String(model.to_string());
+                    changed = true;
+                }
             }
         }
         WireProtocol::Chat => {}
@@ -160,5 +180,6 @@ pub fn error_frame(protocol: WireProtocol, message: &str, sequence: i64) -> byte
         WireProtocol::Chat => super::chat_frame(&json!({
             "error": { "type": "upstream_error", "message": message },
         })),
+        WireProtocol::Gemini => super::chat_frame(&gemini::error_body(502, message)),
     }
 }
