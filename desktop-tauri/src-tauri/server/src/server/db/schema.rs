@@ -1021,6 +1021,20 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     // v13 清掉的历史正文行数（0 = 这一轮什么都没删）：循环后据此决定是否
     // VACUUM（见本函数尾部那段）。放循环外是因为 VACUUM 不能在事务里跑。
     let mut cleaned_raw_rows = 0usize;
+    // ── beta 旧库的编号错位修补 ───────────────────────────────────
+    // 3.6.1-beta.1 及更早的 beta 库把 39–42 用在了自己的列上
+    // （returned_model / 上下游 request id / task_plugins 重放 /
+    // privacy_hits），而上游 3.6.2 的 39–42 从未执行。合并上游 3.6.3 后
+    // 39–42 回归上游语义，这类库的 user_version 已在 42，主循环从 43 起跑，
+    // 而 v43 依赖 v39 加的 `is_stream` 列 —— 建索引直接报
+    // 「no such column: is_stream」，整个库打不开（面板登录、API Key 全部
+    // 失效）。这里先按上游语义把 39–42 幂等重放一遍；39 / 42 的 DDL 已改成
+    // 列存在性检查，对已执行过的库是空操作。
+    if (39..=42).contains(&current) {
+        for version in 39..=42 {
+            apply_version(&conn, version, &mut cleaned_raw_rows)?;
+        }
+    }
     for version in (current + 1)..=SCHEMA_VERSION {
         // 每个版本一个独立事务：DDL 与版本号必须一起生效或一起不生效，
         // 否则中断后会出现「表已建、版本号还是旧的」（下次启动重跑 DDL，
@@ -1156,10 +1170,25 @@ fn apply_version(
         36 => local_direct_v36::migrate_local_direct_antigravity(conn),
         37 => conn.execute_batch(include_str!("schema_request_protocol.sql")),
         38 => conn.execute_batch(include_str!("schema_api_key_usage.sql")),
-        39 => conn.execute_batch(include_str!("schema_request_speed.sql")),
+        // v39：requests 补流式 / 思考 / 测速四列（上游 3.6.2 的语义）。
+        // 用列存在性检查而不是直接 ALTER：beta 旧库的 39 是别的列，重放与
+        // 上游库升级都可能遇到已存在的列。
+        39 => {
+            ensure_requests_column(conn, "is_stream", "INTEGER")?;
+            ensure_requests_column(conn, "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_requests_column(conn, "decode_tokens", "INTEGER")?;
+            ensure_requests_column(conn, "decode_ms", "INTEGER")
+        }
         40 => conn.execute_batch(include_str!("schema_summary_index.sql")),
         41 => conn.execute_batch(include_str!("schema_v41_indexes.sql")),
-        42 => conn.execute_batch(include_str!("schema_task_plugins_source.sql")),
+        // v42：task_plugins 补结构化安装来源列（上游 3.6.2 的语义）。
+        // 同样按列存在性检查，理由同上。
+        42 => ensure_table_column(
+            conn,
+            "task_plugins",
+            "source_info_json",
+            "TEXT NOT NULL DEFAULT ''",
+        ),
         43 => v43_upgrade_logs_and_indexes(conn),
         44 => v44_upgrade_request_speed_status(conn),
         45 => v45_upgrade_local_direct_device_cols(conn),
@@ -1181,15 +1210,27 @@ fn apply_version(
 
 /// 给 `requests` 补一列；列已存在时什么都不做（迁移可重入）。
 fn ensure_requests_column(conn: &Connection, column: &str, ddl: &str) -> rusqlite::Result<()> {
+    ensure_table_column(conn, "requests", column, ddl)
+}
+
+/// 给指定表补一列；列已存在时什么都不做（迁移可重入）。
+fn ensure_table_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> rusqlite::Result<()> {
     let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = ?1)",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+        ),
         [column],
         |row| row.get(0),
     )?;
     if exists {
         return Ok(());
     }
-    conn.execute_batch(&format!("ALTER TABLE requests ADD COLUMN {column} {ddl}"))
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
 }
 
 /// 版本 45：为 `local_direct_refs` 补齐 `device_id` 与 `device_name` 列，支持桌面客户端远端上报本机直连用量。

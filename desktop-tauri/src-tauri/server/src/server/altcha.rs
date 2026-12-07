@@ -53,6 +53,9 @@ const STORE_CAP: usize = 4096;
 /// 「本服务器签发过的题」，客户端自造的题不在案，直接拒。
 static STORE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
+/// 库不可用时使用的进程内签名密钥（见 [`secret`]）。
+static FALLBACK_SECRET: OnceLock<String> = OnceLock::new();
+
 fn store() -> &'static Mutex<HashMap<String, i64>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -85,18 +88,22 @@ fn random_range(min: u32, max: u32) -> u32 {
     min + (u32::from_le_bytes(buf) % span)
 }
 
-/// HMAC 签名密钥：库里没有就现场生成并落库（幂等：库不可用时退化为
-/// 进程内随机 —— 桌面形态没有登录页，无所谓；headless 必有库）。
+/// HMAC 签名密钥：库里没有就现场生成并落库。库不可用时（打开失败）退回
+/// **进程内固定**的一份随机密钥：签发与验签都走同一个进程，必须拿到同一把，
+/// 否则每次调用都重新生成、签出的 challenge 永远验不过。
 fn secret() -> String {
-    let existing = access::kv_get(KV_SECRET_KEY);
-    if let Some(value) = existing {
+    if let Some(value) = access::kv_get(KV_SECRET_KEY) {
         return value;
     }
-    let mut buf = [0u8; 32];
-    getrandom::getrandom(&mut buf).expect("系统随机源不可用");
-    let generated: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-    access::kv_put(KV_SECRET_KEY, &generated);
-    generated
+    FALLBACK_SECRET
+        .get_or_init(|| {
+            let mut buf = [0u8; 32];
+            getrandom::getrandom(&mut buf).expect("系统随机源不可用");
+            let generated: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+            access::kv_put(KV_SECRET_KEY, &generated);
+            generated
+        })
+        .clone()
 }
 
 /// 机器人校验是否启用（设置页开关，默认开）。`local_panel` 决定读哪一端

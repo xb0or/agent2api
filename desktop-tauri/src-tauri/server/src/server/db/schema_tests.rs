@@ -499,3 +499,52 @@ fn v43_to_v44_adds_decode_status_preserving_existing_rows() {
     assert_eq!(ms, Some(600));
     assert_eq!(status, "");
 }
+
+#[test]
+fn beta_legacy_v42_database_replays_upstream_v39_to_v42_before_v43() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for v in 1..=38 {
+        apply_version(&conn, v, &mut cleaned).unwrap();
+    }
+    ensure_requests_column(&conn, "returned_model", "TEXT NOT NULL DEFAULT ''").unwrap();
+    ensure_requests_column(&conn, "downstream_request_id", "TEXT NOT NULL DEFAULT ''").unwrap();
+    ensure_requests_column(&conn, "upstream_request_id", "TEXT NOT NULL DEFAULT ''").unwrap();
+    conn.execute_batch(include_str!("schema_task_plugins.sql"))
+        .unwrap();
+    ensure_requests_column(&conn, "privacy_hits", "TEXT NOT NULL DEFAULT '[]'").unwrap();
+    conn.pragma_update(None, "user_version", 42).unwrap();
+    let missing: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'is_stream')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(missing);
+
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+    for column in ["is_stream", "reasoning_tokens", "decode_tokens", "decode_ms"] {
+        let exists: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = '{column}')"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "requests.{column}");
+    }
+    let source_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_plugins') WHERE name = 'source_info_json')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(source_exists);
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+}
